@@ -461,10 +461,6 @@ const ITEM_DRINK_MAP = [
   {invNums:[4553],                drinkOz:{marg:11.75}},
   {invNums:[4554],                drinkOz:{marg:10.75}},
   {invNums:[4555],                drinkOz:{marg:9.25}},
-  // CPT — Mai Tai Swirl
-  {invNums:[1909,1959],           drinkOz:{marg:6,    maitai:2}},
-  {invNums:[4023,4826,4229,4932], drinkOz:{marg:9,    maitai:3}},
-  {invNums:[4024,4827,4230,4933], drinkOz:{marg:12,   maitai:4}},
 ];
 
 // Build fast lookup: invNum → drinkOz
@@ -526,6 +522,35 @@ const BATCH_LABELS = {small:'Small', medium:'Medium', large:'Large', xl:'XL'};
 const DAYS         = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
 const DAYS_SHORT   = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 const EDITABLE_BATCH_IDS = new Set(['rotating','weekend']); // always editable without admin
+// Drinks that are permanently discontinued — purged from saved/cloud data on every load
+const RETIRED_DRINK_IDS = new Set(['maitai','paloma']);
+const RETIRED_NAME_RE   = /mai\s*tai|paloma/i;
+
+// Safety stock is stored per location as safety[dayIndex][drinkId] = quarts
+// (keyed by drink ID so adding/removing drinks never shifts other drinks' values)
+function defaultSafety() {
+  return DEFAULT_SAFETY.map(row => {
+    const obj = {};
+    DEFAULT_DRINKS.forEach((d, j) => { obj[d.id] = row[j] || 0; });
+    return obj;
+  });
+}
+// Convert legacy array rows (indexed by DEFAULT_DRINKS order) to id-keyed objects
+const LEGACY_SAFETY_ORDER = ['marg','hornitos','sangria','paradise','rotating','weekend','manhattan','zerop'];
+function normalizeSafety(rows) {
+  if (!Array.isArray(rows) || rows.length !== 7) return defaultSafety();
+  return rows.map(row => {
+    if (Array.isArray(row)) {
+      const obj = {};
+      LEGACY_SAFETY_ORDER.forEach((id, j) => { obj[id] = Number(row[j]) || 0; });
+      return obj;
+    }
+    return (row && typeof row === 'object') ? row : {};
+  });
+}
+function isRetiredDrink(d) {
+  return RETIRED_DRINK_IDS.has(d.id) || RETIRED_NAME_RE.test(d.name || '');
+}
 
 // ═══════════════════════════════════════════════════
 // SUPABASE
@@ -568,7 +593,7 @@ function emptyLocData() {
   return {
     dbfDailyOz: {}, dbfUploadDate: null, dbfFileName: null,
     dbfDateRange: null, refDateOverride: null, lastInventory: {},
-    safety: JSON.parse(JSON.stringify(DEFAULT_SAFETY))
+    safety: defaultSafety()
   };
 }
 
@@ -576,13 +601,21 @@ function buildState(saved) {
   if (saved) {
     if (!saved.locations) saved.locations = {};
 
-    // Migration: remove any retired drink IDs
+    // Built-in drinks an admin removed via Manage Drinks (so they aren't re-added on load)
+    if (!Array.isArray(saved.removedDrinks)) saved.removedDrinks = [];
+    const removed = new Set(saved.removedDrinks);
+
+    // Migration: drop retired/discontinued drinks (Mai Tai, Paloma) no matter how they were saved,
+    // drop unknown built-ins, and drop built-ins an admin removed
     const activeIds = new Set(DEFAULT_DRINKS.map(d => d.id));
-    if (saved.drinks) saved.drinks = saved.drinks.filter(d => activeIds.has(d.id) || d.isCustom);
+    if (!saved.drinks) saved.drinks = [];
+    saved.drinks = saved.drinks.filter(d =>
+      !isRetiredDrink(d) && !removed.has(d.id) && (activeIds.has(d.id) || d.isCustom)
+    );
 
     // Ensure all DEFAULT_DRINKS exist in state.drinks with up-to-date properties
-    if (!saved.drinks) saved.drinks = [];
     DEFAULT_DRINKS.forEach(def => {
+      if (removed.has(def.id)) return; // admin removed it — keep it gone
       const existing = saved.drinks.find(d => d.id === def.id);
       if (!existing) {
         saved.drinks.push(JSON.parse(JSON.stringify(def)));
@@ -607,15 +640,12 @@ function buildState(saved) {
       if (!saved.locations[loc]) {
         saved.locations[loc] = emptyLocData();
       } else {
-        // Add safety array if missing (migrate from old global state.safety)
-        if (!saved.locations[loc].safety) {
-          const src = saved.safety || DEFAULT_SAFETY;
-          saved.locations[loc].safety = JSON.parse(JSON.stringify(src));
-        }
-        // Ensure safety rows have enough columns for all drinks
-        const targetLen = DEFAULT_DRINKS.length;
+        // Safety: migrate from old global state.safety if missing, then convert to id-keyed rows
+        const src = saved.locations[loc].safety || saved.safety || DEFAULT_SAFETY;
+        saved.locations[loc].safety = normalizeSafety(JSON.parse(JSON.stringify(src)));
+        // Strip retired drinks out of each day's safety row
         saved.locations[loc].safety.forEach(row => {
-          while (row.length < targetLen) row.push(0);
+          RETIRED_DRINK_IDS.forEach(id => { delete row[id]; });
         });
         // Ensure other required fields
         if (!saved.locations[loc].dbfDailyOz)   saved.locations[loc].dbfDailyOz = {};
@@ -636,6 +666,7 @@ function buildState(saved) {
     location: 'WG',
     locations,
     adminPassword: 'admin',
+    removedDrinks: [],
   };
 }
 
@@ -842,12 +873,12 @@ function renderDrinkInputs() {
 
   drinks.forEach(d => {
     const last = locData().lastInventory[d.col] ?? '';
-    const oz   = ozData ? (ozData[d.id] || 0) : d.usageOz;
+    const oz   = ozData ? (ozData[d.id] || 0) : (Number(d.usageOz) || 0);
     const qt   = (oz / 32).toFixed(2);
     const manualTag = (ref && ref.manual) ? ' ⚡' : '';
     const usageLabel = ozData
       ? `Usage (${ref.date}${manualTag}): ${oz.toFixed(1)} oz / ${qt} qt`
-      : (d.usageOz > 0 ? `Usage (stored): ${d.usageOz.toFixed(1)} oz` : 'No DBF data — upload file');
+      : (Number(d.usageOz) > 0 ? `Usage (stored): ${Number(d.usageOz).toFixed(1)} oz` : 'No DBF data — upload file');
 
     grid.innerHTML += `
       <div class="drink-card">
@@ -873,18 +904,16 @@ function calculate() {
   const dow     = today.getDay();
   const ld      = locData();
   // Per-location safety stock (not shared globally)
-  const safety  = ld.safety ? ld.safety[dow] : (DEFAULT_SAFETY[dow]);
+  const safety  = (ld.safety && ld.safety[dow]) || {};
   const ref     = findRefDate(today);
   const ozData  = ref ? getUsageOzFromDBF(ref.date) : null;
   const drinks  = activeDrinks();
 
   const results = drinks.map((d, i) => {
-    // Find the drink's index in the full DEFAULT_DRINKS array for safety lookup
-    const defIdx = DEFAULT_DRINKS.findIndex(dd => dd.id === d.id);
-    const safStock = (safety && defIdx >= 0) ? (safety[defIdx] || 0) : 0;
+    const safStock = Number(safety[d.id]) || 0;
 
     const onHand      = parseFloat(document.getElementById('inv-'+d.col)?.value) || 0;
-    const rawOz       = ozData ? (ozData[d.id] || 0) : d.usageOz;
+    const rawOz       = ozData ? (ozData[d.id] || 0) : (Number(d.usageOz) || 0);
     const usageQts    = rawOz / 32;
     const shortage    = onHand - usageQts - safStock;
     const needMake    = shortage < 0;
@@ -1179,7 +1208,7 @@ function renderSettings() {
   const ozData = ref ? getUsageOzFromDBF(ref.date) : null;
   const drinks = activeDrinks();
   drinks.forEach(d => {
-    const oz = ozData ? (ozData[d.id]||0) : d.usageOz;
+    const oz = ozData ? (ozData[d.id]||0) : (Number(d.usageOz) || 0);
     const nameCell = d.fixed
       ? `<td><span class="fixed-name">${d.name}</span><span class="fixed-tag">fixed</span></td>`
       : `<td><input type="text" id="name-${d.col}" value="${d.name}" placeholder="Drink name"></td>`;
@@ -1193,7 +1222,7 @@ function renderSettings() {
 
   // ── Safety Stock (per location) ──────────────────
   const ld = locData();
-  if (!ld.safety) ld.safety = JSON.parse(JSON.stringify(DEFAULT_SAFETY));
+  if (!ld.safety) ld.safety = defaultSafety();
 
   if (!adminUnlocked) {
     document.getElementById('safety-settings').innerHTML = `
@@ -1223,8 +1252,7 @@ function renderSettings() {
     DAYS.forEach((day, i) => {
       safetyHtml += `<tr><td><strong>${DAYS_SHORT[i]}</strong></td>`;
       drinks.forEach(d => {
-        const defIdx = DEFAULT_DRINKS.findIndex(dd => dd.id === d.id);
-        const val = (ld.safety[i] && defIdx >= 0) ? (ld.safety[i][defIdx] || 0) : 0;
+        const val = (ld.safety[i] && ld.safety[i][d.id]) || 0;
         safetyHtml += `<td><input type="number" id="safety-${i}-${d.id}" value="${val}" step="0.5" min="0"></td>`;
       });
       safetyHtml += '</tr>';
@@ -1335,13 +1363,10 @@ function saveSettings() {
     }
     // Save safety stock FOR THIS LOCATION ONLY
     if (adminUnlocked) {
-      const defIdx = DEFAULT_DRINKS.findIndex(dd => dd.id === d.id);
-      if (defIdx >= 0) {
-        DAYS.forEach((_,i) => {
-          const v = parseFloat(document.getElementById(`safety-${i}-${d.id}`)?.value);
-          if (!isNaN(v)) ld.safety[i][defIdx] = v;
-        });
-      }
+      DAYS.forEach((_,i) => {
+        const v = parseFloat(document.getElementById(`safety-${i}-${d.id}`)?.value);
+        if (!isNaN(v)) ld.safety[i][d.id] = v;
+      });
     }
     // Batch sizes (never touch marg — it's always locked; never save xl for non-marg)
     if (d.id !== 'marg') {
@@ -1364,7 +1389,8 @@ function saveSettings() {
 function resetToDefaults() {
   if (!confirm(`Reset drink names, safety stock, and batch sizes for ${state.location} to defaults? DBF data will be kept.`)) return;
   state.drinks = JSON.parse(JSON.stringify(DEFAULT_DRINKS));
-  locData().safety = JSON.parse(JSON.stringify(DEFAULT_SAFETY));
+  state.removedDrinks = [];
+  locData().safety = defaultSafety();
   saveState(state);
   renderSettings();
   renderDrinkInputs();
@@ -1510,12 +1536,16 @@ function dmRemoveDrink(col) {
   const idx = state.drinks.indexOf(drink);
   state.drinks.splice(idx, 1);
 
-  // Remove from each location's safety arrays
+  // Remember removed built-in drinks so they don't come back on the next load
+  if (!drink.isCustom) {
+    if (!Array.isArray(state.removedDrinks)) state.removedDrinks = [];
+    if (!state.removedDrinks.includes(drink.id)) state.removedDrinks.push(drink.id);
+  }
+
+  // Remove its safety stock values at every location (other drinks are unaffected)
   LOCATIONS.forEach(loc => {
     const ld = state.locations[loc];
-    if (ld && ld.safety) {
-      ld.safety.forEach(row => { row.splice(idx, 1); });
-    }
+    if (ld && ld.safety) ld.safety.forEach(row => { delete row[drink.id]; });
   });
 
   rebuildCustomLookup();
@@ -1564,12 +1594,10 @@ function dmSubmit() {
 
   state.drinks.push(newDrink);
 
-  // Extend safety arrays for all locations
+  // Start the new drink at 0 safety stock at every location
   LOCATIONS.forEach(loc => {
     const ld = state.locations[loc];
-    if (ld && ld.safety) {
-      ld.safety.forEach(row => { row.push(0); });
-    }
+    if (ld && ld.safety) ld.safety.forEach(row => { row[newDrink.id] = 0; });
   });
 
   rebuildCustomLookup();
